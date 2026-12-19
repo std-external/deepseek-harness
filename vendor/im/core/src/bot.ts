@@ -64,6 +64,7 @@ import { type InternalRouteCallback, InternalRouter } from './internal.ts'
 import type { Mode, TransformResult } from './mode.ts'
 import {
   type ChatRef, type InboundMessage, type Login, type MembersPage, type MessageRef, Status, type Target, type User,
+  type UserRef,
 } from './protocol.ts'
 import {
   createResourceFetcher, MemoryResourceCache, type PrepareContext, prepare, type Prepared, type ResolvedResource,
@@ -905,6 +906,12 @@ export abstract class Bot<C = unknown> {
    * that chat; returns `undefined` when threads are unsupported for `parent` (or absent on platforms without threads).
    */
   threadChat?(parent: ChatRef, rootMessageId: string, name?: string): ChatRef | undefined
+  /**
+   * The member a publication that answers a stored message (`options.quote`) must mention in its content, or
+   * `undefined` when a quote reference alone shows the answer as a reply. `dsh-im` prepends the returned member as a
+   * user `<at>` element before rendering, which selects a mode that renders mentions natively when one exists.
+   */
+  replyMention?(chat: ChatRef, sender: UserRef): UserRef | undefined
   /** `satori:` internal URLs from decode. */
   getResource?(src: string, signal?: AbortSignal): Promise<Response>
 

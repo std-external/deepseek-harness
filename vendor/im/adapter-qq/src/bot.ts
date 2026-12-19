@@ -14,7 +14,7 @@
  * @module @deepseek-ai/cordis-plugin-im-adapter-qq/bot
  */
 
-import { Adapter, Inject, type MessageHandle, type Mode, PlatformError, type PrepareContext, type ResolvedResource, type ResourceKind, type ResourceRef, type SendContext, type SentPart, type Session, type StreamDriver, type Target } from '@deepseek-ai/cordis-plugin-im-core'
+import { Adapter, Inject, type ChatRef, type MessageHandle, type Mode, PlatformError, type PrepareContext, type ResolvedResource, type ResourceKind, type ResourceRef, type SendContext, type SentPart, type Session, type StreamDriver, type Target, type UserRef } from '@deepseek-ai/cordis-plugin-im-core'
 import { type Context } from '@deepseek-ai/cordis'
 import { type Http } from '@deepseek-ai/cordis-plugin-http'
 import { type QqAddress, QqApi, parseChatId } from './api.ts'
@@ -263,6 +263,16 @@ export class QQBot extends Adapter<QQConfig, QQModes> {
   /** Map a platform failure onto the core taxonomy. */
   override classify(error: unknown): PlatformError {
     return classify(error)
+  }
+
+  /**
+   * The member a group reply names: QQ renders `<qqbot-at-user>` tags only inside a markdown body, and a group reply
+   * whose content carries no mention shows no `@` at all. A 单聊 reply answers the only member of the chat, where QQ
+   * shows no mention, and a message written by a bot is not a person a reply addresses.
+   */
+  override replyMention(chat: ChatRef, sender: UserRef): UserRef | undefined {
+    if (chat.type !== 'group' || !sender.id || sender.isBot === true) return undefined
+    return sender
   }
 
  // -------------------------------------------------------------------------------------------------------------

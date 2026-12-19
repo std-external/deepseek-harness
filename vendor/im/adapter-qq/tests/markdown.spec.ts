@@ -68,6 +68,14 @@ describe('QQ markdown mode', () => {
     ].join('\n\n'))])
   })
 
+  it('renders a group reply with the answered member mention as one markdown message', async () => {
+    const bot = await mountQQ({ markdown: true })
+    const result = await bot.render(group, h('message', h('quote', { id: 'REFIDX_abc' }),
+      h('p', h('at', { type: 'user', id: 'u-alice', name: 'Alice' }), ' hi')))
+    expect(result.mode).toBe('markdown')
+    expect(result.payloads).toEqual([markdown('<qqbot-at-user id="u-alice" /> hi')])
+  })
+
   it('renders inline code as a plain span and a code block as a verbatim fence', async () => {
     const bot = await mountQQ({ markdown: true })
     const code = 'const a = 1\n\nif (a) {\n  b(`x|y`) // #1\n}'

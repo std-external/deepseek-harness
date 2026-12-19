@@ -8,8 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   Bot, createRenderReport, createThreadChat, directive, EXPRESSIVE_DIRECTIVE, h, normalize, PartialSendError,
-  PlatformError, splitDirectives, StreamAbortError, StreamLimitError, toText, type Fragment,
-  type MessageHandle, type MessageStream, type SendOptions, type SendResult, type Target,
+  PlatformError, splitDirectives, StreamAbortError, StreamLimitError, toText, type ChatRef, type Element,
+  type Fragment, type MessageHandle, type MessageStream, type SendOptions, type SendResult, type Target,
+  type UserRef,
 } from '@deepseek-ai/cordis-plugin-im-core'
 import { createTextMode, mountFakeAdapter, type FakeAdapter } from '@deepseek-ai/cordis-plugin-im-core/src/testing.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -45,6 +46,8 @@ class StubBot extends Bot {
   readonly sends: { target: Target; content: Fragment; options: SendOptions }[] = []
   answer: (call: { target: Target; content: Fragment; options: SendOptions }) => Promise<SendResult> = async call =>
     stubResult(call.target, call.content, ['stub-1'])
+  /** Platform reply-mention rule; absent leaves replies without a mention. */
+  mention: ((chat: ChatRef, sender: UserRef) => UserRef | undefined) | undefined
 
   constructor(ctx: Context) {
     super(ctx, undefined, { id: 'stub:bot', platform: 'stub' })
@@ -53,6 +56,10 @@ class StubBot extends Bot {
   override send(target: Target, content: Fragment, options: SendOptions): Promise<SendResult> {
     this.sends.push({ target, content, options })
     return this.answer({ target, content, options })
+  }
+
+  override replyMention(chat: ChatRef, sender: UserRef): UserRef | undefined {
+    return this.mention?.(chat, sender)
   }
 
   override stream(): MessageStream {
@@ -162,6 +169,11 @@ function ownDraft(key: ImMessageKey, chat: ImChatKey = CHAT): ImMessageDraft {
 /** An inbound draft that carries the referrer its adapter decoded (QQ passive key / Lark thread placement). */
 function inboundDraft(key: ImMessageKey, referrer: unknown, chat: ImChatKey = CHAT): ImMessageDraft {
   return { ...ownDraft(key, chat), sender: { id: 'user-1', self: false }, addressed: true, via: 'platform', referrer }
+}
+
+/** An inbound draft posted by one named sender (a reply's mention names the quoted sender). */
+function senderDraft(key: ImMessageKey, sender: ImMessageDraft['sender'], chat: ImChatKey = STUB_CHAT): ImMessageDraft {
+  return { ...inboundDraft(key, undefined, chat), sender }
 }
 
 describe('ImSender.send', () => {
@@ -310,6 +322,70 @@ describe('ImSender.send', () => {
     await store.put(inboundDraft(ImMessageKey('fake:bot', 'm9'), undefined), 'none')
     await sender.send(CHAT, h.text('hello'), { quote: ImMessageKey('fake:bot', 'm9') })
     expect(bot.operations[0]?.payload).toMatchObject({ quote: 'm9' })
+  })
+
+  it('prepends the answered sender when the platform asks for a reply mention', async () => {
+    const { stub, sender, store } = await boot()
+    stub.mention = (_chat, quoted) => quoted
+    await store.put(senderDraft(ImMessageKey('stub:bot', 'm9'), { id: 'member-1', name: 'Alice', self: false }), 'none')
+    await sender.send(STUB_CHAT, h('p', 'hi'), { quote: ImMessageKey('stub:bot', 'm9') })
+    const content = stub.sends[0]!.content as Element<'message'>
+    expect(content.children.map(child => child.type)).toEqual(['quote', 'p'])
+    expect(toText(content)).toBe('@Alice hi')
+  })
+
+  it('prepends the answered sender to a markdown reply as well', async () => {
+    const { stub, sender, store } = await boot()
+    stub.mention = (_chat, quoted) => quoted
+    await store.put(senderDraft(ImMessageKey('stub:bot', 'm9'), { id: 'member-1', name: 'Alice', self: false }), 'none')
+    await sender.sendMarkdown(STUB_CHAT, '**hi**', { quote: ImMessageKey('stub:bot', 'm9') })
+    const content = stub.sends[0]!.content as Element<'message'>
+    expect(content.children.map(child => child.type)).toEqual(['quote', 'p'])
+    expect(toText(content)).toBe('@Alice hi')
+  })
+
+  it('leaves a quote without a mention when the platform asks for none', async () => {
+    const { stub, sender, store } = await boot()
+    await store.put(senderDraft(ImMessageKey('stub:bot', 'm9'), { id: 'member-1', name: 'Alice', self: false }), 'none')
+    await sender.send(STUB_CHAT, h('p', 'hi'), { quote: ImMessageKey('stub:bot', 'm9') })
+    expect(toText(stub.sends[0]!.content)).toBe('hi')
+  })
+
+  it('mentions only replies, never plain sends', async () => {
+    const { stub, sender } = await boot()
+    stub.mention = (_chat, quoted) => quoted
+    await sender.send(STUB_CHAT, h('p', 'hi'))
+    expect(toText(stub.sends[0]!.content)).toBe('hi')
+  })
+
+  it('never mentions a message the bot itself published', async () => {
+    const { stub, sender, store } = await boot()
+    stub.mention = (_chat, quoted) => quoted
+    await store.put(ownDraft(ImMessageKey('stub:bot', 'm9'), STUB_CHAT), 'none')
+    await sender.send(STUB_CHAT, h('p', 'hi'), { quote: ImMessageKey('stub:bot', 'm9') })
+    expect(toText(stub.sends[0]!.content)).toBe('hi')
+  })
+
+  it('keeps an authored mention of the same sender instead of doubling it', async () => {
+    const { stub, sender, store } = await boot()
+    stub.mention = (_chat, quoted) => quoted
+    await store.put(senderDraft(ImMessageKey('stub:bot', 'm9'), { id: 'member-1', name: 'Alice', self: false }), 'none')
+    await sender.send(STUB_CHAT, h('p', h('at', { type: 'user', id: 'member-1', name: 'Alice' }), ' hi'), {
+      quote: ImMessageKey('stub:bot', 'm9'),
+    })
+    const content = stub.sends[0]!.content as Element<'message'>
+    expect(toText(content)).toBe('@Alice hi')
+    expect(JSON.stringify(content).match(/"type":"at"/g)).toHaveLength(1)
+  })
+
+  it('gives the mention its own leading paragraph when the message opens with another block', async () => {
+    const { stub, sender, store } = await boot()
+    stub.mention = (_chat, quoted) => quoted
+    await store.put(senderDraft(ImMessageKey('stub:bot', 'm9'), { id: 'member-1', self: false }), 'none')
+    await sender.send(STUB_CHAT, h('h1', 'title'), { quote: ImMessageKey('stub:bot', 'm9') })
+    const content = stub.sends[0]!.content as Element<'message'>
+    expect(content.children.map(child => child.type)).toEqual(['quote', 'p', 'h1'])
+    expect(toText(content)).toBe('@member-1\ntitle')
   })
 
   it('runs im/publish around single send: expands <markdown>, mutates content/directives, preserves quote, and exposes handle after next()', async () => {

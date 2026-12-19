@@ -99,6 +99,8 @@ interface ResolvedTarget {
   readonly chatInfo: ImChat
   readonly target: Target
   readonly quoteId: string | undefined
+  /** User mention the reply prepends when the platform asks for one (`Bot.replyMention`). */
+  readonly mention: Element<'at'> | undefined
 }
 
 /**
@@ -176,7 +178,9 @@ export class ImSender {
     const quoteId = this.quoteId(chat, options.quote)
     const digest = options.operationId === undefined ? '' : fingerprint(withQuote(content, quoteId), options)
     return await this.publishWithReceipt(chat, options, digest, bot =>
-      this.publishSingle({ bot, chat, chatInfo, target, quoteId }, content, options))
+      this.publishSingle({
+        bot, chat, chatInfo, target, quoteId, mention: this.replyMentionOf(bot, chat, options.quote),
+      }, content, options))
   }
 
   /** The body of {@link sendMarkdown}, async so every refusal is a rejection rather than a synchronous throw. */
@@ -185,7 +189,9 @@ export class ImSender {
     const quoteId = this.quoteId(chat, options.quote)
     const digest = options.operationId === undefined ? '' : fingerprint(withQuote(h.markdown(text), quoteId), options)
     return await this.publishWithReceipt(chat, options, digest, bot =>
-      this.runSendMarkdown({ bot, chat, chatInfo, target, quoteId }, text, options))
+      this.runSendMarkdown({
+        bot, chat, chatInfo, target, quoteId, mention: this.replyMentionOf(bot, chat, options.quote),
+      }, text, options))
   }
 
   /**
@@ -201,7 +207,9 @@ export class ImSender {
     const { target, chatInfo } = this.resolveAdmitted(chat, options)
     const bot = this.botOf(chat)
     const quoteId = this.quoteId(chat, options.quote)
-    const resolved: ResolvedTarget = { bot, chat, chatInfo, target, quoteId }
+    const resolved: ResolvedTarget = {
+      bot, chat, chatInfo, target, quoteId, mention: this.replyMentionOf(bot, chat, options.quote),
+    }
     const id = options.operationId
     if (id === undefined) {
       const { underlying, attributedKeys } = this.openStream(bot, target, chat, options)
@@ -340,6 +348,28 @@ export class ImSender {
   }
 
   /**
+   * The `<at>` element a reply prepends when the platform asks for one (`Bot.replyMention`): the sender of the quoted
+   * message, so a QQ group reply carries a `<qqbot-at-user>` mention and resolves to the markdown mode that renders
+   * it. A message the bot itself published is never mentioned.
+   *
+   * @param bot - bot serving the chat.
+   * @param chat - target chat key.
+   * @param quote - stored message the publication answers, if any.
+   * @returns the user mention to prepend, or `undefined` when the platform needs none.
+   */
+  private replyMentionOf(bot: Bot, chat: ImChatKey, quote: ImMessageKey | undefined): Element<'at'> | undefined {
+    if (quote === undefined || typeof bot.replyMention !== 'function') return undefined
+    const targetChat = this.deps.store.chat(chat)
+    const quoted = this.deps.store.get(quote)
+    if (targetChat === undefined || quoted === undefined || !isQuotedInChat(targetChat, quoted)) return undefined
+    const sender = quoted.sender
+    if (!sender.id || sender.self) return undefined
+    const mention = bot.replyMention(targetChat.ref, sender)
+    if (mention === undefined || !mention.id) return undefined
+    return h('at', { type: 'user', id: mention.id, ...mention.name ? { name: mention.name } : {} })
+  }
+
+  /**
    * Session and admitted chat whose send or stream produced a message (button attribution).
    * @param message - platform message key.
    * @returns the sending session and chat key, when this process (or a receipt it loaded) knows it.
@@ -467,7 +497,8 @@ export class ImSender {
     try {
       const result = await this.ctx.waterfall('im/publish', publishCtx, async () => {
         innerResult = await this.dispatchPublished(
-          resolved.bot, resolved.target, publishCtx.content, publishCtx.directives, resolved.quoteId, options,
+          resolved.bot, resolved.target, publishCtx.content, publishCtx.directives, resolved.quoteId, resolved.mention,
+          options,
         )
         return innerResult
       })
@@ -481,7 +512,7 @@ export class ImSender {
       this.ctx.logger.warn('IM publish listener failed for %s; sending original content: %s',
         resolved.chat, messageOf(error))
       return await this.dispatchPublished(
-        resolved.bot, resolved.target, initialContent, initialDirectives, resolved.quoteId, options,
+        resolved.bot, resolved.target, initialContent, initialDirectives, resolved.quoteId, resolved.mention, options,
       )
     }
   }
@@ -496,12 +527,13 @@ export class ImSender {
     content: Element<'message'>,
     directives: ContentDirectives,
     quoteId: string | undefined,
+    mention: Element<'at'> | undefined,
     options: ImSendOptions,
   ): Promise<ImSendResult> {
     const deadline = this.deadline(options.signal)
     try {
       if (deadline.signal.aborted) return { status: 'failed', error: CANCELLED }
-      const assembled = assembleContent(content, directives, quoteId)
+      const assembled = assembleContent(content, directives, quoteId, mention)
       const key = options.idempotencyKey ?? options.operationId
       const sendOpts: SendOptions = {
         ...options,
@@ -513,7 +545,7 @@ export class ImSender {
         result = await bot.send(target, assembled, sendOpts)
       } catch (error) {
         if (options.fitLimit === true && isUnpublishedLimitError(error)) {
-          const effective = extractEffective(content, directives, quoteId)
+          const effective = extractEffective(content, directives, quoteId, mention)
           const fitted = await fitElementTree(bot, target, effective.content, effective.directives, {
             ...options, signal: deadline.signal,
           })
@@ -546,7 +578,7 @@ export class ImSender {
     attributedKeys: ReadonlySet<ImMessageKey>,
     onSettled: (outcome: ImSendResult, error?: unknown) => void,
   ): ImMessageStream {
-    const { bot, chat, chatInfo, target, quoteId } = resolved
+    const { bot, chat, chatInfo, target, quoteId, mention } = resolved
     const streamId = randomUUID()
     const strategy = underlying.strategy
     const abortCleanups = new Set<() => void>()
@@ -671,7 +703,7 @@ export class ImSender {
             })
           }
           frameState.dispatched = true
-          underlying.update(assembleContent(publishCtx.content, publishCtx.directives, quoteId))
+          underlying.update(assembleContent(publishCtx.content, publishCtx.directives, quoteId, mention))
           return Promise.resolve({
             status: 'queued' as const,
             ...underlying.handle === undefined ? {} : { handle: underlying.handle },
@@ -683,7 +715,7 @@ export class ImSender {
         } else if (!state.closing && !state.aborted && !state.settled) {
           this.ctx.logger.warn('IM publish listener failed on stream update for %s; sending original frame: %s',
             chat, messageOf(error))
-          underlying.update(assembleContent(initialContent, initialDirectives, quoteId))
+          underlying.update(assembleContent(initialContent, initialDirectives, quoteId, mention))
         }
       }
     }
@@ -763,14 +795,14 @@ export class ImSender {
         directivesToClose: ContentDirectives,
       ): Promise<ImSendResult> => {
         if (isEnded()) return { status: 'failed', error: 'Stream aborted' }
-        const assembled = assembleContent(contentToClose, directivesToClose, quoteId)
+        const assembled = assembleContent(contentToClose, directivesToClose, quoteId, mention)
         try {
           let sendResult: SendResult
           try {
             sendResult = await underlying.close(assembled)
           } catch (error) {
             if (options.fitLimit === true && isUnpublishedLimitError(error)) {
-              const effective = extractEffective(contentToClose, directivesToClose, quoteId)
+              const effective = extractEffective(contentToClose, directivesToClose, quoteId, mention)
               const fitted = await fitElementTree(bot, target, effective.content, effective.directives, options)
               if (isEnded()) return { status: 'failed', error: 'Stream aborted' }
               const baseKey = options.idempotencyKey ?? options.operationId
@@ -1087,11 +1119,12 @@ export function operationId(sessionId: SessionId, toolCallId: string): string {
   return createHash('sha256').update(`${sessionId}\u0000${toolCallId}`).digest('hex')
 }
 
-/** Merge `directives` with any `<meta>` injected into `content`, strip `<meta>`, and attach `<quote>` if needed. */
+/** Merge `directives` with any `<meta>` injected into `content`, strip `<meta>`, and attach `<quote>` and the reply mention if needed. */
 function extractEffective(
   content: Element<'message'>,
   directives: ContentDirectives,
   quoteId: string | undefined,
+  mention: Element<'at'> | undefined,
 ): { content: Element<'message'>; directives: ContentDirectives } {
   const split = splitDirectives(content)
   const effectiveDirectives: ContentDirectives = {
@@ -1101,23 +1134,48 @@ function extractEffective(
   const baseChildren = Array.isArray(split.content) ? split.content as Element[] : content.children
   const hasQuote = quoteId === undefined || baseChildren.some(child => child.type === 'quote')
   if (hasQuote && !Array.isArray(split.content)) {
-    return { content, directives: effectiveDirectives }
+    return { content: withReplyMention(content, mention), directives: effectiveDirectives }
   }
   const children = hasQuote ? baseChildren : [h('quote', { id: quoteId }), ...baseChildren]
   return {
-    content: h('message', ...children),
+    content: withReplyMention(h('message', ...children), mention),
     directives: effectiveDirectives,
   }
 }
 
-/** Re-apply root directives and optional `<quote>` to a normalized `<message>` before platform dispatch. */
+/** Re-apply root directives, optional `<quote>` and the reply mention to a normalized `<message>` before platform dispatch. */
 function assembleContent(
   content: Element<'message'>,
   directives: ContentDirectives,
   quoteId: string | undefined,
+  mention: Element<'at'> | undefined,
 ): Fragment {
-  const effective = extractEffective(content, directives, quoteId)
+  const effective = extractEffective(content, directives, quoteId, mention)
   return applyDirectives(effective.content, effective.directives)
+}
+
+/** Whether `node` mentions the user `id` anywhere in its subtree. */
+function mentionsUser(node: Element, id: string): boolean {
+  if (node.type === 'at' && node.attrs.type === 'user' && node.attrs.id === id) return true
+  return (node.children as Element[]).some(child => mentionsUser(child, id))
+}
+
+/**
+ * Prepend the member a reply mentions (`Bot.replyMention`) as a user `<at>` at the head of the message's first
+ * paragraph, or as a leading paragraph of its own when the message opens with another block. A message that already
+ * mentions that member is left untouched, so an authored mention is never doubled.
+ */
+function withReplyMention(content: Element<'message'>, mention: Element<'at'> | undefined): Element<'message'> {
+  const id = mention?.attrs.id
+  if (mention === undefined || !id || mentionsUser(content, id)) return content
+  const children = content.children as Element[]
+  const index = children.findIndex(child => child.type !== 'quote' && child.type !== 'title' && child.type !== 'summary')
+  if (index < 0) return h('message', ...children, h('p', mention))
+  const next = [...children]
+  const first = children[index]
+  if (first?.type === 'p') next[index] = h('p', mention, ' ', ...(first.children as Element[]))
+  else next.splice(index, 0, h('p', mention))
+  return h('message', ...next)
 }
 
 /**

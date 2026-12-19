@@ -127,6 +127,15 @@ describe('QQBot shell', () => {
     expect(streaming.bot.streamDriver('text', group)).toBeUndefined()
   })
 
+  it('asks for a mention of the answered member in group replies only', async () => {
+    const { bot } = await mount({ transport: 'none' })
+    const alice = { id: 'MEMBER_OPENID', name: 'Alice' }
+    expect(bot.replyMention(group.chat, alice)).toEqual(alice)
+    expect(bot.replyMention(direct.chat, { id: 'USER_OPENID' })).toBeUndefined()
+    expect(bot.replyMention(group.chat, { id: 'BOT_OPENID', isBot: true })).toBeUndefined()
+    expect(bot.replyMention(group.chat, { id: '' })).toBeUndefined()
+  })
+
   it('does not implement threadChat and rejects thread targets cleanly', async () => {
     const { bot } = await mount({ transport: 'none', stream: true })
     expect(bot.threadChat).toBeUndefined()
