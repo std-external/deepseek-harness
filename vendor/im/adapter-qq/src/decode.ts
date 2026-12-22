@@ -4,7 +4,9 @@
  *
  * Event families:
  * - `GROUP_AT_MESSAGE_CREATE` / `C2C_MESSAGE_CREATE` → one `message` session each. `content` is tokenized into
- * `text` / `at` (`<@openid>`, `<@!openid>`, `<qqbot-at-user id>`, `<qqbot-at-everyone/>`), `attachments` become
+ * `text` / `at` (`<@openid>`, `<@!openid>`, `<qqbot-at-user id>`, `<qqbot-at-everyone/>`) and `emoji` elements for
+ * the inline face markups QQ embeds in the body (`<faceType=…,faceId="…",ext="…">` and the `<$…>` 魔法表情
+ * template), `attachments` become
  * `img` / `audio` / `video` / `file` elements with their platform URL as `src`, `ark_data` becomes
  * `<raw platform="qq" type="ark">` because a structured card is a platform-only kind, 聊天记录
  * (`msg_elements[].message_type = 102`) becomes
@@ -333,18 +335,40 @@ interface DecodedInline {
   nodes: Element[]
   all: boolean
   self: boolean
-  /** Whether the text held something visible (non-whitespace text or a mention). */
+  /** Whether the text held something visible (non-whitespace text, a mention or an emoji). */
   text: boolean
 }
 
-/** `<@openid>`, `<@!openid>`, `<qqbot-at-user id="…"/>` and `<qqbot-at-everyone/>` of a message body . */
-const MENTION_PATTERN = /<@!?([^>\s]+)>|<qqbot-at-user\b([^>]*)>|<qqbot-at-everyone\b[^>]*>/g
+/**
+ * Inline markup of a message body: mentions (`<@openid>`, `<@!openid>`, `<qqbot-at-user id="…"/>`,
+ * `<qqbot-at-everyone/>`), face tags (`<faceType=…,faceId="…",ext="…">`) and 魔法表情 templates (`<$…>`).
+ */
+const INLINE_PATTERN = /<@!?([^>\s]+)>|<qqbot-at-user\b([^>]*)>|<qqbot-at-everyone\b[^>]*>|<[^<>]*\bfaceType=\d+[^<>]*>|<\$[^<>]+>/g
 
 /** `id="…"` of a `<qqbot-at-user>` tag. */
 const AT_USER_ID = /\bid\s*=\s*"([^"]*)"/i
 
+/** `faceType=…`, `faceId="…"` and `ext="…"` of a `<faceType=…>` tag, in any attribute order. */
+const FACE_TYPE = /\bfaceType\s*=\s*(\d+)/i
+const FACE_ID = /\bfaceId\s*=\s*"([^"]*)"/i
+const FACE_EXT = /\bext\s*=\s*"([^"]*)"/i
+
+/** Readable fallback for a face tag whose `ext.text` is absent or unusable. */
+const FACE_FALLBACK_NAME: Readonly<Record<string, string>> = {
+  '1': '表情',
+  '3': '超级表情',
+  '4': '表情包',
+  '5': '表情',
+  '6': '动画表情',
+}
+
+/** Bounds on the base64 `ext` JSON and the face name it carries. */
+const MAX_FACE_EXT_LENGTH = 4096
+const MAX_FACE_NAME_LENGTH = 64
+
 /**
- * Split the platform text into `text` and `at` elements; plain text stays literal (it is never parsed as markup).
+ * Split the platform text into `text`, `at` and `emoji` elements; other text stays literal (it is never parsed as
+ * markup).
  *
  * @param source - `content` of the event body.
  * @param selfIds - every id that names the bot; a mention carrying one of them is a mention of the bot.
@@ -361,7 +385,7 @@ function decodeInline(source: string, selfIds: readonly string[]): DecodedInline
     nodes.push(h.text(value))
   }
   let last = 0
-  for (const match of source.matchAll(MENTION_PATTERN)) {
+  for (const match of source.matchAll(INLINE_PATTERN)) {
     const index = match.index ?? 0
     pushText(source.slice(last, index))
     const raw = match[0]
@@ -374,8 +398,8 @@ function decodeInline(source: string, selfIds: readonly string[]): DecodedInline
       nodes.push(h('at', { type: 'all' }))
       all = true
       text = true
-    } else {
-      const id = nonEmpty(AT_USER_ID.exec(match[2] ?? '')?.[1])
+    } else if (raw.startsWith('<qqbot-at-user')) {
+      const id = nonEmpty(AT_USER_ID.exec(raw)?.[1])
       if (id) {
         nodes.push(h('at', { type: 'user', id }))
         text = true
@@ -384,11 +408,72 @@ function decodeInline(source: string, selfIds: readonly string[]): DecodedInline
  // A malformed tag is literal text, not a lost mention.
         pushText(raw)
       }
+    } else if (raw.startsWith('<$')) {
+      nodes.push(magicFaceElement(raw))
+      text = true
+    } else {
+      const face = faceElement(raw)
+      if (face) {
+        nodes.push(face)
+        text = true
+      } else {
+        pushText(raw)
+      }
     }
     last = index + raw.length
   }
   pushText(source.slice(last))
   return { nodes, all, self, text }
+}
+
+/**
+ * One `<faceType=…,faceId="…",ext="…">` tag as an `<emoji>` element.
+ *
+ * `ext` is a base64 JSON object whose `text` field carries the face name QQ shows (`[左哼哼]`, `[侦查]`); it wins
+ * over the fallback name because some ids change meaning across client versions. A missing or empty `faceId` still
+ * needs a non-empty `id` for the vocabulary, so the tag kind names it. A malformed tag is left as literal text.
+ */
+function faceElement(raw: string): Element | undefined {
+  const faceType = FACE_TYPE.exec(raw)?.[1]
+  if (!faceType) return
+  const faceId = (FACE_ID.exec(raw)?.[1] ?? '').trim() || `faceType-${faceType}`
+  const name = faceTextFromExt(FACE_EXT.exec(raw)?.[1] ?? '') ?? FACE_FALLBACK_NAME[faceType] ?? '表情'
+  return h('emoji', { id: faceId, name })
+}
+
+/** The readable face name carried by `ext`, without its `[` `]` wrapper. */
+function faceTextFromExt(ext: string): string | undefined {
+  const raw = ext.trim()
+  if (!raw || raw.length > MAX_FACE_EXT_LENGTH) return
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'))
+    if (!isDict(parsed) || typeof parsed.text !== 'string') return
+    const name = parsed.text.trim().replace(/^\[(.*)\]$/, '$1').trim()
+    return name && name.length <= MAX_FACE_NAME_LENGTH ? name : undefined
+  } catch {
+    return
+  }
+}
+
+/**
+ * One QQ 魔法表情 template as an `<emoji>` element.
+ *
+ * A single-character template `<$²>` names the face id its code point carries (178 here); the four-character form
+ * `<$ÿĀ\x0e\x07>` carries the sticker pack and item indices after the `ÿ/ǿ` + `Ā` markers. Neither template names
+ * the emoji, so the element keeps the indices and a readable generic label instead of the raw control characters.
+ */
+function magicFaceElement(raw: string): Element {
+  const body = Array.from(raw.slice(2, -1))
+  const [first] = body
+  if (body.length === 1 && first) {
+    return h('emoji', { id: String(first.codePointAt(0)), name: '表情' })
+  }
+  if (body.length === 4 && (first === '\u00ff' || first === '\u01ff') && body[1] === '\u0100') {
+    const pack = body[2]!.codePointAt(0)!
+    const item = body[3]!.codePointAt(0)!
+    return h('emoji', { id: `magic-${pack}-${item}`, name: '表情包' })
+  }
+  return h('emoji', { id: 'magic', name: '表情' })
 }
 
 /**
@@ -464,7 +549,7 @@ function decodeQuote(payload: Dict): InboundMessage['quote'] | undefined {
         ? normalize(buildForwardElement(id, bundle, forwardInline))
         : normalize(buildForwardChildren(parsed, forwardInline))
     } else {
-      quote.content = normalize(h.text(text))
+      quote.content = normalize(decodeInline(text, []).nodes)
     }
   }
   return quote

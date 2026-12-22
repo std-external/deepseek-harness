@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Http from '@deepseek-ai/cordis-plugin-http'
 import { Satori, type Session } from '@deepseek-ai/cordis-plugin-im-core'
-import { toText, type Element, type Tag } from '@deepseek-ai/satori-element'
+import { normalize, toText, type Element, type Tag } from '@deepseek-ai/satori-element'
 import QQBot, { Config, type GatewayDispatch, type QQConfig } from '@deepseek-ai/cordis-plugin-im-adapter-qq'
 import {
   decodeTimestamp,
@@ -364,6 +364,70 @@ describe('QQ inbound messages', () => {
     expect(message.mentions.all).toBe(false)
     expect(collection(message.content, 'at').map(element => attrs(element))).toEqual([{ type: 'user', id: SELF_ID }])
     expect(toText(message.content)).toContain('在吗')
+  })
+
+  it('decodes QQ face tags and 魔法表情 templates into readable emoji elements', async () => {
+    const { bot } = await mount()
+    const content = `你好<faceType=1,faceId="14",ext="eyJ0ZXh0Ijoi5bem5ZO85ZO8In0=">`
+      + `<faceType=4,faceId="",ext="eyJ0ZXh0IjoiW+S+puafpV0ifQ==">`
+      + `<faceType=6,faceId="0",ext="eyJ0ZXh0IjoiIn0=">`
+      + `<$²><$ÿĀ\x0e\x07><faceType=5,faceId="",ext="eyJ0ZXh0IjoiW+aIkV0ifQ==">`
+      + `保留<普通>尖括号<faceType=1,faceId="300",ext="%%%">`
+    const frame: GatewayDispatch = {
+      op: 0,
+      t: 'GROUP_AT_MESSAGE_CREATE',
+      id: 'GROUP_AT_MESSAGE_CREATE:faces',
+      d: {
+        id: 'ROBOT1.0_faces',
+        author: { id: GROUP_MEMBER, member_openid: GROUP_MEMBER, username: '小明', bot: false },
+        group_openid: 'B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5',
+        content,
+        message_type: 0,
+        timestamp: '2026-07-21T10:32:00+08:00',
+      },
+    }
+    const message = messageOf(await bot.decodeDispatch(frame))
+
+    expect(collection(message.content, 'emoji').map(element => attrs(element))).toEqual([
+      { id: '14', name: '左哼哼' },
+      { id: 'faceType-4', name: '侦查' },
+      { id: '0', name: '动画表情' },
+      { id: '178', name: '表情' },
+      { id: 'magic-14-7', name: '表情包' },
+      { id: 'faceType-5', name: '我' },
+      { id: '300', name: '表情' },
+    ])
+    const rendered = toText(message.content)
+    expect(rendered).toContain('你好:左哼哼::侦查::动画表情::表情::表情包::我:')
+    expect(rendered).toContain('保留<普通>尖括号')
+    expect(rendered).not.toContain('faceType=')
+    expect(rendered).not.toContain('<$')
+    expect(() => normalize(message.content)).not.toThrow()
+  })
+
+  it('decodes face tags in a quoted message body', async () => {
+    const { bot } = await mount()
+    const frame: GatewayDispatch = {
+      op: 0,
+      t: 'C2C_MESSAGE_CREATE',
+      id: 'C2C_MESSAGE_CREATE:quote-face',
+      d: {
+        id: 'ROBOT1.0_quote_face',
+        author: { id: 'C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6', user_openid: 'C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6' },
+        content: '哈哈',
+        message_type: 103,
+        msg_elements: [{
+          msg_idx: 'REFIDX_quote_face==',
+          message_type: 103,
+          content: '你好<faceType=1,faceId="14",ext="eyJ0ZXh0Ijoi5bem5ZO85ZO8In0=">',
+        }],
+        message_scene: { source: 'default', ext: ['ref_msg_idx=REFIDX_quote_face=='] },
+        timestamp: '2026-07-21T10:33:00+08:00',
+      },
+    }
+    const message = messageOf(await bot.decodeDispatch(frame))
+
+    expect(toText(message.quote!.content!)).toBe('你好:左哼哼:')
   })
 
   it('never returns empty content', async () => {
